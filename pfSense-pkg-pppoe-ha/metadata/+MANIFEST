@@ -1,9 +1,9 @@
 name= pfSense-pkg-pppoe-ha
-version= "0.1.3"
+version= "0.1.4"
 origin= net/pfSense-pkg-pppoe-ha
 comment= PPPoE High Availability – GUI + devd/rc handling
 www= https=//docs.netgate.com/pfsense/en/latest/development/develop-packages.html
-maintainer= you@example.com
+maintainer= https://github.com/woffko/
 licenses= [BSD2CLAUSE]
 desc= |
   PPPoE High Availability for pfSense.
@@ -11,6 +11,6 @@ desc= |
   Backend: devd rule listens for CARP transitions and toggles PPPoE up/down
   rc helper: reloads devd and reconciles state at boot
 
-arch= FreeBSD:15:amd64 
+arch= FreeBSD:16:amd64 
 prefix= /
 
