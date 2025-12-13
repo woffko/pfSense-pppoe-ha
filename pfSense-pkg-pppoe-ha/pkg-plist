@@ -2,6 +2,7 @@
 usr/local/pkg/pppoe_ha.xml
 usr/local/pkg/pppoe_ha.inc
 usr/local/share/pfSense-pkg-pppoe-ha/info.xml
+usr/local/etc/rc.d/pppoe_ha.conf
 @mode 755
 usr/local/sbin/pppoe_ha_event
 usr/local/sbin/pppoe_ha_event.php
