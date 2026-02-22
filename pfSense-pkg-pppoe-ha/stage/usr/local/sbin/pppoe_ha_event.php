@@ -9,6 +9,11 @@
  * manual:
  *   /usr/local/sbin/pppoe_ha_event reconcile [vhid]
  *   /usr/local/sbin/pppoe_ha_event reconcile_quiet [vhid]
+ *
+ * (ADDED) devd IFNET:
+ *   /usr/local/sbin/pppoe_ha_event ifnet <pppoeX> <LINK_UP|LINK_DOWN>
+ *     schedules a delayed reconcile (10 min) for VHID(s) mapped to that real PPPoE iface
+ *     and ignores IFNET events while the per-VHID suppression window is active.
  */
 
 require_once("util.inc");
@@ -32,6 +37,10 @@ function ha_log_debug($msg) { ha_log($msg, LOG_DEBUG); }
 const SUPPRESS_DIR           = '/var/run/pppoe_ha';
 const STABILIZE_POLL_SEC     = 30;   // sleep granularity
 const STABILIZE_SUPPRESS_SEC = 180;  // suppression window per VHID
+
+// (ADDED) IFNET delayed reconcile
+const IFNET_DELAY_SEC        = 600;  // 10 minutes delay before "force" reconcile
+const IFNET_PENDING_GRACE    = 120;  // keep "pending" marker a bit longer to avoid duplicates
 
 /* utils */
 function ppha_sanitize_token($s) {
@@ -78,6 +87,31 @@ function ppha_is_suppressed(int $vhid) {
     return true;
 }
 
+/* (ADDED) IFNET delayed reconcile pending markers (dedupe) */
+function ppha_ifnet_pending_path(int $vhid, string $real) {
+    @mkdir(SUPPRESS_DIR, 0755, true);
+    $real = preg_replace('/[^A-Za-z0-9_.:\-]/', '_', $real);
+    return SUPPRESS_DIR . "/ifnet_pending.vhid{$vhid}.{$real}.json";
+}
+function ppha_ifnet_is_pending(int $vhid, string $real) {
+    $path = ppha_ifnet_pending_path($vhid, $real);
+    if (!file_exists($path)) return false;
+    $j = json_decode(@file_get_contents($path), true);
+    if (!is_array($j) || empty($j['until'])) { @unlink($path); return false; }
+    if (time() >= (int)$j['until']) { @unlink($path); return false; }
+    return true;
+}
+function ppha_ifnet_set_pending(int $vhid, string $real, string $etype) {
+    $path  = ppha_ifnet_pending_path($vhid, $real);
+    $until = time() + IFNET_DELAY_SEC + IFNET_PENDING_GRACE;
+    $data  = ['until'=>$until, 'vhid'=>$vhid, 'real'=>$real, 'etype'=>$etype];
+    @file_put_contents($path, json_encode($data));
+}
+function ppha_ifnet_clear_pending(int $vhid, string $real) {
+    $path = ppha_ifnet_pending_path($vhid, $real);
+    if (file_exists($path)) { @unlink($path); }
+}
+
 /* spawn helper in background */
 function spawn_bg(array $args) {
     $php  = PHP_BINARY ?: "/usr/local/bin/php";
@@ -119,6 +153,22 @@ function ppha_build_targets($only_vhid = null) {
         ];
     }
     return $targets;
+}
+
+/* (ADDED) map real PPPoE ifname -> affected VHIDs from config */
+function ppha_vhids_for_real_iface(string $real) : array {
+    $real = trim($real);
+    if ($real === '') return [];
+    $targets = ppha_build_targets(null);
+    if (!$targets) return [];
+
+    $vhids = [];
+    foreach ($targets as $t) {
+        if (($t['iface_real'] ?? '') === $real) {
+            $vhids[(int)$t['vhid']] = true;
+        }
+    }
+    return array_keys($vhids);
 }
 
 /* parse CARP subsystem and read state */
@@ -315,6 +365,54 @@ function master_post_sequence(int $vhid, string $iface, string $real) {
     }
 }
 
+/* (ADDED) IFNET delayed reconcile worker: wait 10 minutes, then wait for suppression to end, then reconcile */
+function ifnet_post_sequence(int $vhid, string $real, string $etype) {
+    // Initial fixed delay: this is the "wait 10 minutes after LINK_UP/DOWN"
+    ha_log("ifnet_post: scheduled vhid={$vhid} real={$real} type={$etype} delay=" . IFNET_DELAY_SEC . "s");
+    sleep(IFNET_DELAY_SEC);
+
+    // If mapping is gone (reconfigured), do nothing
+    $vhids_now = ppha_vhids_for_real_iface($real);
+    if (!in_array($vhid, array_map('intval', $vhids_now), true)) {
+        ha_log("ifnet_post: mapping changed, vhid={$vhid} no longer mapped to {$real} - cancel");
+        ppha_ifnet_clear_pending($vhid, $real);
+        return;
+    }
+
+    // Do not interfere while suppression window is active: wait it out
+    while (ppha_is_suppressed($vhid)) {
+        $rem = ppha_get_suppression_remaining($vhid);
+        $sleep = ($rem > STABILIZE_POLL_SEC) ? STABILIZE_POLL_SEC : $rem;
+        if ($sleep <= 0) { break; }
+        ha_log_debug("ifnet_post: still suppressed vhid={$vhid} rem={$rem}s - waiting");
+        sleep($sleep);
+    }
+
+    ppha_ifnet_clear_pending($vhid, $real);
+
+    // Final enforcement reconcile (quiet to avoid spam on GUI toggles/flaps)
+    ha_log("ifnet_post: reconcile vhid={$vhid} (real={$real} type={$etype})");
+    reconcile_target($vhid, true);
+}
+
+/* (ADDED) schedule IFNET delayed reconcile per affected VHID, with dedupe and suppression ignore */
+function schedule_ifnet_delayed_reconcile(int $vhid, string $real, string $etype) {
+    // Ignore IFNET while stabilization suppression is active
+    if (ppha_is_suppressed($vhid)) {
+        ha_log_debug("IFNET ignored (suppressed): vhid={$vhid} real={$real} type={$etype}");
+        return;
+    }
+
+    // Dedupe: if already pending, do not schedule again
+    if (ppha_ifnet_is_pending($vhid, $real)) {
+        ha_log_debug("IFNET ignored (pending exists): vhid={$vhid} real={$real} type={$etype}");
+        return;
+    }
+
+    ppha_ifnet_set_pending($vhid, $real, $etype);
+    spawn_bg(['IFNET_POST', (string)$vhid, $real, $etype]);
+}
+
 /* event dispatch (ignore if suppressed for this VHID) */
 function handle_carp_state_change($vhid, $state) {
     if (ppha_is_suppressed((int)$vhid)) {
@@ -345,6 +443,47 @@ function main_entry($argv) {
         exit(0);
     }
 
+    // (ADDED) IFNET handler: schedule delayed reconcile for VHID(s) mapped to this pppoeX
+    if ($cmd === 'IFNET') {
+        $real  = ppha_sanitize_token($argv[1] ?? '');
+        $etype = strtoupper(ppha_sanitize_token($argv[2] ?? ''));
+
+        // Only PPPoE ifaces are relevant
+        if (!is_pppoe_real($real)) {
+            ha_log_debug("IFNET ignored: iface={$real} (not pppoeX)");
+            exit(0);
+        }
+
+        // Only link transitions
+        if (!in_array($etype, ['LINK_UP', 'LINK_DOWN'], true)) {
+            ha_log_debug("IFNET ignored: iface={$real} type={$etype}");
+            exit(0);
+        }
+
+        $vhids = ppha_vhids_for_real_iface($real);
+        if (!$vhids) {
+            ha_log_debug("IFNET ignored: {$real} not present in PPPoE-HA mappings");
+            exit(0);
+        }
+
+        // Schedule delayed reconcile per affected VHID
+        ha_log("Handle IFNET event: {$real} {$etype} -> schedule reconcile in " . IFNET_DELAY_SEC . "s for vhid(s)=" . implode(',', $vhids));
+        foreach ($vhids as $vhid) {
+            schedule_ifnet_delayed_reconcile((int)$vhid, $real, $etype);
+        }
+        exit(0);
+    }
+
+    // (ADDED) IFNET delayed worker entry
+    if ($cmd === 'IFNET_POST') {
+        $vhid = (int)($argv[1] ?? 0);
+        $real = (string)($argv[2] ?? '');
+        $etype = (string)($argv[3] ?? '');
+        if ($vhid <= 0 || $real === '' || $etype === '') { exit(1); }
+        ifnet_post_sequence($vhid, $real, $etype);
+        exit(0);
+    }
+
     if ($cmd === 'RECONCILE') {
         $arg_vhid = (int)($argv[1] ?? 0);
         if ($arg_vhid > 0) { reconcile_target($arg_vhid, false); }
@@ -370,6 +509,7 @@ function main_entry($argv) {
 
     echo "Usage:\n";
     echo "  pppoe_ha_event carp <vhid|carpX|vhid@realif> <MASTER|BACKUP>\n";
+    echo "  pppoe_ha_event ifnet <pppoeX> <LINK_UP|LINK_DOWN>\n";
     echo "  pppoe_ha_event reconcile [vhid]\n";
     echo "  pppoe_ha_event reconcile_quiet [vhid]\n";
     exit(1);
