@@ -184,13 +184,50 @@ function get_pppoe_status($real) {
     ];
 }
 
+/* mpd5 (legacy PPPoE) process helpers */
+function mpd_pidfile_for($friendly) {
+    return "/var/run/pppoe_" . $friendly . ".pid";
+}
+
+function mpd_running_for_iface($friendly) {
+    $pidfile = mpd_pidfile_for($friendly);
+    if (!file_exists($pidfile)) return false;
+    $pid = (int)trim(@file_get_contents($pidfile));
+    return ($pid > 0 && posix_kill($pid, 0));
+}
+
+function mpd_kill_by_pidfile($pidfile, $timeout_sec = 5) {
+    if (!file_exists($pidfile)) return true;
+    $pid = (int)trim(@file_get_contents($pidfile));
+    if ($pid <= 0) { @unlink($pidfile); return true; }
+    if (!posix_kill($pid, 0)) { @unlink($pidfile); return true; }
+    posix_kill($pid, SIGTERM);
+    $start = time();
+    while (posix_kill($pid, 0) && (time() - $start) < $timeout_sec) {
+        usleep(200000);
+    }
+    if (posix_kill($pid, 0)) { posix_kill($pid, SIGKILL); }
+    @unlink($pidfile);
+    return true;
+}
+
 /* pfSense iface ops */
 function iface_up($friendly){
     $cmd = "/usr/local/sbin/pfSctl -c " . escapeshellarg("interface reload {$friendly}");
     mwexec($cmd);
 }
-function iface_down($real){
+function iface_down($real, $friendly = null) {
+    // Preferred: let pfSense properly tear down the interface (kills the
+    // underlying mpd5 daemon for legacy PPPoE and cleans up netgraph nodes) —
+    // a bare "ifconfig down" does NOT stop mpd5, which keeps redialing.
+    if ($friendly !== null && function_exists('interface_bring_down')) {
+        interface_bring_down($friendly, false);
+    }
     mwexec("/sbin/ifconfig " . escapeshellarg($real) . " down");
+    // Belt-and-braces in case mpd5 survived the above.
+    if ($friendly !== null) {
+        mpd_kill_by_pidfile(mpd_pidfile_for($friendly));
+    }
 }
 
 /* apply one CARP state */
@@ -217,7 +254,7 @@ function ppha_apply_target_state(array $t, string $state) {
 
         case 'BACKUP':
             ha_log("VHID {$vhid} BACKUP - down {$iface} ({$real})");
-            iface_down($real);
+            iface_down($real, $iface);
             break;
 
         default:
@@ -254,7 +291,7 @@ function reconcile_target(int $vhid, bool $quiet=false) {
                 }
             }
             if (!$quiet) ha_log("reconcile: BACKUP - bring {$real} down");
-            iface_down($real);
+            iface_down($real, $iface);
 
         } else {
             if (!$quiet) ha_log("reconcile: VHID {$vhid} state INIT - skip");
