@@ -1,5 +1,5 @@
 name= pfSense-pkg-pppoe-ha
-version= "0.1.4"
+version= "0.1.5"
 origin= net/pfSense-pkg-pppoe-ha
 comment= PPPoE High Availability – GUI + devd/rc handling
 www= https=//docs.netgate.com/pfsense/en/latest/development/develop-packages.html

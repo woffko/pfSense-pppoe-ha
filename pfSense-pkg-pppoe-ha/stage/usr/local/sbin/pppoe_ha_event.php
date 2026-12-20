@@ -189,26 +189,33 @@ function mpd_pidfile_for($friendly) {
     return "/var/run/pppoe_" . $friendly . ".pid";
 }
 
+/* isvalidpid() and sigkillbypid() come from util.inc (pgrep/pkill -F), so
+ * this needs neither the posix nor the pcntl PHP extension. */
 function mpd_running_for_iface($friendly) {
-    $pidfile = mpd_pidfile_for($friendly);
-    if (!file_exists($pidfile)) return false;
-    $pid = (int)trim(@file_get_contents($pidfile));
-    return ($pid > 0 && posix_kill($pid, 0));
+    return isvalidpid(mpd_pidfile_for($friendly));
 }
 
 function mpd_kill_by_pidfile($pidfile, $timeout_sec = 5) {
-    if (!file_exists($pidfile)) return true;
-    $pid = (int)trim(@file_get_contents($pidfile));
-    if ($pid <= 0) { @unlink($pidfile); return true; }
-    if (!posix_kill($pid, 0)) { @unlink($pidfile); return true; }
-    posix_kill($pid, SIGTERM);
-    $start = time();
-    while (posix_kill($pid, 0) && (time() - $start) < $timeout_sec) {
+    if (!isvalidpid($pidfile)) { @unlink($pidfile); return true; }
+    sigkillbypid($pidfile, "TERM");
+    $deadline = microtime(true) + $timeout_sec;
+    while (isvalidpid($pidfile) && microtime(true) < $deadline) {
         usleep(200000);
     }
-    if (posix_kill($pid, 0)) { posix_kill($pid, SIGKILL); }
+    if (isvalidpid($pidfile)) { sigkillbypid($pidfile, "KILL"); }
     @unlink($pidfile);
     return true;
+}
+
+/* Dial-on-demand PPP: interface_bring_down() does not stop mpd5 there, it
+ * queues "interface reconfigure", which would start mpd5 again. */
+function ppp_is_ondemand($real) {
+    foreach ((array)config_get_path('ppps/ppp', []) as $ppp) {
+        if (is_array($ppp) && ($ppp['if'] ?? '') === $real) {
+            return isset($ppp['ondemand']);
+        }
+    }
+    return false;
 }
 
 /* pfSense iface ops */
@@ -220,7 +227,8 @@ function iface_down($real, $friendly = null) {
     // Preferred: let pfSense properly tear down the interface (kills the
     // underlying mpd5 daemon for legacy PPPoE and cleans up netgraph nodes) —
     // a bare "ifconfig down" does NOT stop mpd5, which keeps redialing.
-    if ($friendly !== null && function_exists('interface_bring_down')) {
+    if ($friendly !== null && function_exists('interface_bring_down') &&
+        !ppp_is_ondemand($real)) {
         interface_bring_down($friendly, false);
     }
     mwexec("/sbin/ifconfig " . escapeshellarg($real) . " down");
@@ -243,7 +251,9 @@ function ppha_apply_target_state(array $t, string $state) {
     switch ($state) {
         case 'MASTER':
             ha_log("VHID {$vhid} MASTER - up {$iface} ({$real})");
-            if (real_iface_present($real)) {
+            // A bare "ifconfig up" only helps while mpd5 still runs; after
+            // iface_down() stopped it, reload so pfSense starts mpd5 again.
+            if (real_iface_present($real) && mpd_running_for_iface($iface)) {
                 mwexec("/sbin/ifconfig " . escapeshellarg($real) . " up");
             } else {
                 iface_up($iface);
@@ -285,7 +295,7 @@ function reconcile_target(int $vhid, bool $quiet=false) {
         } elseif ($state === 'BACKUP') {
             if (is_pppoe_real($real)) {
                 $st = get_pppoe_status($real);
-                if (!$st['up_flag'] || !$st['running_flag']) {
+                if ((!$st['up_flag'] || !$st['running_flag']) && !mpd_running_for_iface($iface)) {
                     if (!$quiet) ha_log("reconcile: BACKUP and PPPoE already down on {$real} - skip");
                     continue;
                 }
